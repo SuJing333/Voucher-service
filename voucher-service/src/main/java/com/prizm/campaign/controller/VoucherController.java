@@ -2,6 +2,8 @@ package com.prizm.campaign.controller;
 
 import com.prizm.campaign.dto.RedeemResponse;
 import com.prizm.campaign.service.VoucherService;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
@@ -14,7 +16,8 @@ public class VoucherController {
 
     @PostMapping("/{code}/redeem")
     public RedeemResponse redeem(@PathVariable String code,
-                                 @RequestParam String userId) {
+                                 // 80 = redemption.user_id / voucher.redeemed_by column size
+                                 @RequestParam @NotBlank @Size(max = 80) String userId) {
         return voucherService.redeem(code, userId);
     }
 

@@ -17,7 +17,7 @@ H2 in-memory DB, seeded from `src/main/resources/schema.sql` + `data.sql` on sta
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a voucher |
+| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a voucher; `userId` required, non-blank, max 80 chars (else 400) |
 | POST | `/vouchers/{code}/void` | Mark a voucher void; voiding a redeemed voucher returns its stock unit |
 | GET | `/campaigns/{id}/stats` | Stock + redemption counts (404 if unknown) |
 | GET | `/campaigns/by-client/{clientCode}/stats` | Same, per client |
