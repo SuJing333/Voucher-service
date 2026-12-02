@@ -14,6 +14,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Date;
@@ -36,11 +38,17 @@ public class VoucherService {
     @Autowired
     private AuditClient auditClient;
 
-    @Autowired
-    private TransactionTemplate transactionTemplate;
+    private final TransactionTemplate transactionTemplate;
 
     @PersistenceContext
     private EntityManager entityManager;
+
+    public VoucherService(PlatformTransactionManager transactionManager) {
+        // READ COMMITTED explicitly: the voucher is read before the campaign lock is taken, and under
+        // REPEATABLE READ (e.g. MySQL's default) the post-lock re-reads would see that stale snapshot.
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.transactionTemplate.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    }
 
     public RedeemResponse redeem(String code, String userId) {
 
