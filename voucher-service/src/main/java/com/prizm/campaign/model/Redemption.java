@@ -23,6 +23,10 @@ public class Redemption {
     @Column(name = "created_at")
     private Date createdAt;
 
+    /** Set when the redeemed voucher is later voided; the row is kept as history. */
+    @Column(name = "voided_at")
+    private Date voidedAt;
+
     public Redemption() {}
 
     public Redemption(Long voucherId, Long campaignId, String userId, Date createdAt) {
@@ -37,4 +41,6 @@ public class Redemption {
     public Long getCampaignId() { return campaignId; }
     public String getUserId() { return userId; }
     public Date getCreatedAt() { return createdAt; }
+    public Date getVoidedAt() { return voidedAt; }
+    public void setVoidedAt(Date voidedAt) { this.voidedAt = voidedAt; }
 }

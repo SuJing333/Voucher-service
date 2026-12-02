@@ -8,7 +8,9 @@ CREATE TABLE campaign (
     client_code     VARCHAR(50)  NOT NULL,
     total_stock     INT          NOT NULL,
     remaining_stock INT          NOT NULL,
-    active          BOOLEAN      NOT NULL DEFAULT TRUE
+    active          BOOLEAN      NOT NULL DEFAULT TRUE,
+    -- max vouchers a single user may redeem in this campaign (voided vouchers don't count)
+    max_redemptions_per_user INT NOT NULL DEFAULT 2 CHECK (max_redemptions_per_user >= 1)
 );
 
 CREATE TABLE voucher (
@@ -25,5 +27,8 @@ CREATE TABLE redemption (
     voucher_id  BIGINT      NOT NULL,
     campaign_id BIGINT      NOT NULL,
     user_id     VARCHAR(80) NOT NULL,
-    created_at  TIMESTAMP   NOT NULL
+    created_at  TIMESTAMP   NOT NULL,
+    voided_at   TIMESTAMP
 );
+
+CREATE INDEX idx_redemption_campaign_user ON redemption (campaign_id, user_id);
