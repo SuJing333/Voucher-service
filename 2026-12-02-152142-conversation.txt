@@ -1,0 +1,1930 @@
+ ▐▛███▛█   Claude Code v2.1.333
+▝▜██████▀  Opus 5.5 · Claude Ultra
+ ▝▝   ▝▝   ~/Documents/GitHub/Voucher-service
+
+
+❯ /clear                                                                        
+
+❯ Context                                                                       
+                                                                                
+  voucher-service is an internal service we use for client promotional          
+  campaigns. A client runs a campaign with a fixed stock of vouchers; end users 
+  redeem a voucher code through the client's storefront, which calls this       
+  service.                                                                      
+                                                                                
+  The code has been around a while and has been worked on by several people.    
+  Treat it as you would any existing production codebase you've just been       
+  handed.                                                                       
+                                                                                
+  Your task                                                                     
+                                                                                
+  Add a per-user redemption limit.                                              
+                                                                                
+  Each campaign should define the maximum number of vouchers a single user may  
+  redeem in that campaign. When a user tries to redeem beyond their limit, the  
+  request should be rejected with a clear reason.                               
+                                                                                
+  Use 2 as the default limit for existing campaigns.                            
+                                                                                
+  That's the whole feature. How you model, store, and enforce it is your call.  
+  enter plan mode and ask me questions.                                         
+
+⏺ Entered plan mode
+  Claude is exploring and planning an approach.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Small codebase — I'll read it directly.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The VoucherService.redeem method lacks @Transactional, so concurrent
+  redemptions could both pass the limit check, and voidVoucher can void
+  already-redeemed vouchers without restoring stock. Next I'll check the
+  campaign seed data. · summary
+
+⏺ Answered Claude's questions:
+  ⎿  · Should a redemption whose voucher was later voided count toward the 
+     user's per-campaign limit? (Seed data: user-99 has 1 REDEEMED + 1 VOID 
+     voucher on campaign 1 — counts as 2 (blocked) or 1 (one more allowed).) → 
+     Exclude voided
+     · How strictly must the limit hold under concurrent requests from the same 
+     user? → Strict: lock + transaction (Recommended)
+     · How should a limit rejection be reported to the storefront? → Add reason 
+     code (Recommended)
+     · What about the pre-existing issues found (hardcoded audit API key, void 
+     not restoring stock/redemption, tests sharing mutable DB state)? → Flag 
+     first, then we decide whether to fix later
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/elegant-fluttering-wadler-of-412de6ed-77d5-4
+     ac6-bd82-61ee8bfb7e62.md · /plan to edit
+     Per-user redemption limit for voucher-service
+
+     Context
+
+     Clients want to cap how many vouchers one end user can redeem within a
+     campaign. Each campaign gets its own limit, and existing campaigns default
+     to 2. A redemption over the limit is rejected with a clear reason.
+
+     Decisions confirmed with the user:
+     - Voided vouchers don't count. Only redemptions whose voucher is still
+       REDEEMED count toward the limit. In the seed data, user-99 has one
+       redeemed and one void voucher on campaign 1, so they count as 1 and can
+       redeem one more.
+     - Strict under concurrency. Redemption runs in a transaction and takes a
+       pessimistic lock on the campaign row.
+     - Add a machine-readable reason to every failure response. HTTP 200,
+       result: "FAILED" and message stay as they are, so existing callers keep
+       working.
+     - Pre-existing issues are listed below, not fixed. The user will decide on
+       them later.
+
+     All paths below are relative to voucher-service/.
+
+     Changes
+
+     1. Schema and model
+
+     - src/main/resources/schema.sql, campaign table: add
+       max_redemptions_per_user INT NOT NULL DEFAULT 2 CHECK 
+       (max_redemptions_per_user >= 1).
+       data.sql doesn't list this column in its inserts, so every seeded
+       campaign gets 2 with no change to that file.
+     - schema.sql: add an index idx_redemption_campaign_user ON 
+       redemption(campaign_id, user_id) for the count query.
+     - model/Campaign.java: add the maxRedemptionsPerUser field
+       (@Column(name="max_redemptions_per_user")) with a getter and setter.
+     - README: note the new column and give the equivalent ALTER TABLE campaign 
+       ADD COLUMN ... DEFAULT 2 NOT NULL for any persistent database. schema.sql
+       drops and recreates the tables, so it only covers in-memory H2.
+
+     2. Repositories
+
+     - CampaignRepository: add @Lock(LockModeType.PESSIMISTIC_WRITE) 
+       @Query("select c from Campaign c where c.id = :id") Optional<Campaign> 
+       findByIdForUpdate(Long id).
+     - RedemptionRepository: add a JPQL count of redemptions that still hold. It
+       joins Voucher on v.id = r.voucherId and filters r.campaignId = 
+       :campaignId and r.userId = :userId and v.status = 'REDEEMED'. The
+       entities have no JPA relationship to each other, so the query uses an
+       explicit theta-join.
+
+     3. Failure reasons
+
+     - New dto/FailureReason.java enum: VOUCHER_NOT_FOUND, 
+       VOUCHER_ALREADY_REDEEMED, VOUCHER_VOID, CAMPAIGN_INACTIVE, 
+       CAMPAIGN_OUT_OF_STOCK, USER_LIMIT_REACHED.
+     - RedeemResponse: add a reason field and getter. fail(...) becomes
+       fail(FailureReason, String message), and all current callers in
+       VoucherService are updated.
+
+     4. Enforcement in VoucherService.redeem
+
+     - Run all checks and writes inside a TransactionTemplate. voidVoucher keeps
+       its existing behaviour.
+     - Order of steps:
+       a. Look up the voucher.
+       b. Run the voucher status checks.
+       c. Load the campaign with findByIdForUpdate. This lock serializes
+          redemptions within the campaign, so the stock check, the per-user
+          limit check and the voucher status can't race. Re-read the voucher
+          after taking the lock (or check its status again) so that two
+          concurrent requests for the same code can't both succeed.
+       d. Run the existing active and stock checks.
+       e. Limit check: if countActiveRedemptions(campaignId, userId) >= 
+          campaign.getMaxRedemptionsPerUser(), reject with USER_LIMIT_REACHED
+          and the message "User has reached the redemption limit (N) for this
+          campaign".
+       f. Do the existing writes.
+     - Move the auditClient.recordRedemption call outside the transaction, after
+       commit. Otherwise a slow HTTP call would hold the campaign lock. It
+       stays best-effort as it is today.
+     - Order of checks: voucher and campaign state are checked before the limit.
+       A user at their limit who submits an invalid code still sees the more
+       specific voucher error.
+
+     5. Tests
+
+     Add a new RedemptionLimitTest in src/test/java/com/prizm/campaign/. The
+     class is @SpringBootTest @Transactional, so each test rolls back and
+     doesn't disturb the existing tests. Existing tests are left untouched.
+     - user-99 on campaign 1: redeeming one more voucher succeeds (the voided
+       one doesn't count). The next attempt fails with USER_LIMIT_REACHED.
+     - A new user can redeem 2 vouchers in campaign 1, and the third fails with
+       USER_LIMIT_REACHED. That user can still redeem in campaign 2, because the
+       limit is per campaign.
+     - Raising a campaign's limit with setMaxRedemptionsPerUser(3) allows a
+       third redemption.
+     - A rejected redemption leaves stock and voucher status unchanged.
+     - Failure responses carry a reason. This includes the existing paths, such
+       as an unknown code giving VOUCHER_NOT_FOUND.
+
+     Verification
+
+     - ./gradlew test: new and existing tests all pass.
+     - ./gradlew bootRun, then:
+       - curl -X POST 'localhost:8080/vouchers/RAYA-0001/redeem?userId=user-99'
+         → OK
+       - curl -X POST 'localhost:8080/vouchers/RAYA-0002/redeem?userId=user-99'
+         → FAILED, reason: USER_LIMIT_REACHED
+
+     Pre-existing issues to flag (not fixed; user to decide)
+
+     1. Hardcoded audit API key in service/AuditClient.java:17. The key is in
+        git history, so it should be rotated and moved to config or secrets. The
+        audit RestTemplate also has no timeouts.
+     2. voidVoucher doesn't follow through on redeemed vouchers. It voids
+        already-REDEEMED vouchers without restoring stock or marking the
+        redemption row. Voiding also has no audit or auth. Under the new rule,
+        voiding a redeemed voucher frees one of the user's slots.
+     3. The existing stock check and double redemption of a single voucher are 
+        racy. Both are fixed as a side effect of step 4.
+     4. Existing tests share mutable H2 state and don't roll back, so they
+        depend on run order.
+     5. Unhandled missing records. campaignRepository.findById(...).get() in
+        VoucherService and CampaignStatsService throws a 500 when the record is
+        missing. Stats also run an N+1 query, and redeemedCount includes voided
+        vouchers.
+     6. userId isn't validated. It can be blank, and it's trusted from the
+        caller.
+     7. No uniqueness constraints. voucher.code has no unique constraint, and
+        there are no foreign keys between the tables.
+
+⏺ Plan approved. Implementing now.
+
+⏺ Bash(python3 - <<'EOF'
+      import re…)
+  ⎿   .../src/main/java/com/prizm/campaign/model/Campaign.java            |
+      5 +++++
+      voucher-service/src/main/resources/schema.sql                       |
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated
+     voucher-service/src/main/java/com/prizm/campaign/model/Campaign.java
+     +5
+      22  
+      23      private boolean active;
+      24  
+      25 +    @Column(name = "max_redemptions_per_user")                 
+      26 +    private int maxRedemptionsPerUser;                         
+      27 +                                                               
+      28      public Long getId() { return id; }
+      29      public void setId(Long id) { this.id = id; }
+      30      public String getName() { return name; }
+     ...
+      37      public void setRemainingStock(int remainingStock) { this.re
+          mainingStock = remainingStock; }
+      38      public boolean isActive() { return active; }
+      39      public void setActive(boolean active) { this.active = activ
+          e; }
+      40 +    public int getMaxRedemptionsPerUser() { return maxRedemptio
+         +nsPerUser; }                                                   
+      41 +    public void setMaxRedemptionsPerUser(int maxRedemptionsPerU
+         +ser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; }   
+      42  }
+  ⎿  Updated voucher-service/src/main/resources/schema.sql +5 -1
+       8      client_code     VARCHAR(50)  NOT NULL,
+       9      total_stock     INT          NOT NULL,
+      10      remaining_stock INT          NOT NULL,
+      11 -    active          BOOLEAN      NOT NULL DEFAULT TRUE         
+      11 +    active          BOOLEAN      NOT NULL DEFAULT TRUE,        
+      12 +    -- max vouchers a single user may redeem in this campaign (
+         +voided vouchers don't count)                                   
+      13 +    max_redemptions_per_user INT NOT NULL DEFAULT 2 CHECK (max_
+         +redemptions_per_user >= 1)                                     
+      14  );
+      15  
+      16  CREATE TABLE voucher (
+     ...
+      29      user_id     VARCHAR(80) NOT NULL,
+      30      created_at  TIMESTAMP   NOT NULL
+      31  );
+      32 +                                                               
+      33 +CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+         +gn_id, user_id);                                               
+
+⏺ Now repositories, the enum, and the response DTO.
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service/src/
+      main/java/com/prizm/campaign && cat > repository/CampaignRepository.java
+      <<'EOF'
+      packag…)
+  ⎿  Created voucher-service/src/main/java/com/prizm/campaign/dto/FailureRe
+     ason.java +11
+       1 +package com.prizm.campaign.dto;                                
+       2 +                                                               
+       3 +/** Machine-readable reason for a failed voucher operation. */ 
+       4 +public enum FailureReason {                                    
+       5 +    VOUCHER_NOT_FOUND,                                         
+       6 +    VOUCHER_ALREADY_REDEEMED,                                  
+       7 +    VOUCHER_VOID,                                              
+       8 +    CAMPAIGN_INACTIVE,                                         
+       9 +    CAMPAIGN_OUT_OF_STOCK,                                     
+      10 +    USER_LIMIT_REACHED                                         
+      11 +}                                                              
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/dto/RedeemRes
+     ponse.java +6 -1
+       5      private String result;
+       6      private String voucherCode;
+       7      private Integer remainingStock;
+       8 +    private FailureReason reason;                              
+       9      private String message;
+      10  
+      11      public static RedeemResponse ok(String code, Integer remain
+          ing) {
+     ...
+      16          return r;
+      17      }
+      18  
+      18 -    public static RedeemResponse fail(String message) {        
+      19 +    public static RedeemResponse fail(FailureReason reason, Str
+         +ing message) {                                                 
+      20          RedeemResponse r = new RedeemResponse();
+      21          r.result = "FAILED";
+      22 +        r.reason = reason;                                     
+      23          r.message = message;
+      24          return r;
+      25      }
+      26  
+      27 +    public boolean isOk() { return "OK".equals(result); }      
+      28 +                                                               
+      29      public String getResult() { return result; }
+      30      public String getVoucherCode() { return voucherCode; }
+      31      public Integer getRemainingStock() { return remainingStock;
+           }
+      32 +    public FailureReason getReason() { return reason; }        
+      33      public String getMessage() { return message; }
+      34  }
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/repository/Ca
+     mpaignRepository.java +13
+       1  package com.prizm.campaign.repository;
+       2  
+       3  import com.prizm.campaign.model.Campaign;
+       4 +import jakarta.persistence.LockModeType;                       
+       5  import org.springframework.data.jpa.repository.JpaRepository;
+       6 +import org.springframework.data.jpa.repository.Lock;           
+       7 +import org.springframework.data.jpa.repository.Query;          
+       8 +import org.springframework.data.repository.query.Param;        
+       9  
+      10  import java.util.List;
+      11 +import java.util.Optional;                                     
+      12  
+      13  public interface CampaignRepository extends JpaRepository<Campa
+          ign, Long> {
+      14  
+      15      List<Campaign> findByClientCode(String clientCode);
+      16 +                                                               
+      17 +    /**                                                        
+      18 +     * Loads the campaign with a row lock (SELECT ... FOR UPDAT
+         +E). Used during redemption so                                  
+      19 +     * stock and per-user limit checks are serialized per campa
+         +ign. Must run inside a transaction.                            
+      20 +     */                                                        
+      21 +    @Lock(LockModeType.PESSIMISTIC_WRITE)                      
+      22 +    @Query("select c from Campaign c where c.id = :id")        
+      23 +    Optional<Campaign> findByIdForUpdate(@Param("id") Long id);
+      24  }
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/repository/Re
+     demptionRepository.java +13
+      2  
+      3  import com.prizm.campaign.model.Redemption;
+      4  import org.springframework.data.jpa.repository.JpaRepository;
+      5 +import org.springframework.data.jpa.repository.Query;           
+      6 +import org.springframework.data.repository.query.Param;         
+      7  
+      8  import java.util.List;
+      9  
+     ...
+      12      List<Redemption> findByVoucherId(Long voucherId);
+      13  
+      14      List<Redemption> findByCampaignId(Long campaignId);
+      15 +                                                               
+      16 +    /**                                                        
+      17 +     * Counts a user's redemptions in a campaign whose voucher 
+         +is still REDEEMED.                                             
+      18 +     * Redemptions of vouchers that were later voided do not co
+         +unt toward the per-user limit.                                 
+      19 +     */                                                        
+      20 +    @Query("select count(r) from Redemption r, Voucher v " +   
+      21 +           "where v.id = r.voucherId " +                       
+      22 +           "and r.campaignId = :campaignId " +                 
+      23 +           "and r.userId = :userId " +                         
+      24 +           "and v.status = 'REDEEMED'")                        
+      25 +    long countActiveRedemptions(@Param("campaignId") Long campa
+         +ignId, @Param("userId") String userId);                        
+      26  }
+
+⏺ I'll drop isOk(): Jackson would add it to the JSON response as an ok field.
+
+⏺ Bash(sed -i '' '/public boolean isOk()/,+1d' dto/RedeemResponse.java && sed -n
+      26,34p dto/RedeemResponse.java)
+  ⎿      public String getResult() { return result; }
+         public String getVoucherCode() { return voucherCode; }
+         public Integer getRemainingStock() { return remainingStock; }
+     … +3 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/dto/RedeemRes
+     ponse.java -2
+      24          return r;
+      25      }
+      26  
+      27 -    public boolean isOk() { return "OK".equals(result); }      
+      28 -                                                               
+      27      public String getResult() { return result; }
+      28      public String getVoucherCode() { return voucherCode; }
+      29      public Integer getRemainingStock() { return remainingStock;
+           }
+
+⏺ Now the service.
+
+⏺ Bash(python3 - <<'EOF'
+      p='service/VoucherService.java'…)
+  ⎿  116:            return new Redeemed(RedeemResponse.fail(reason, messag
+     e), null, null, null);
+     123:            return RedeemResponse.fail(FailureReason.VOUCHER_NOT_F
+     OUND, "Voucher not found");
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/service/Vouch
+     erService.java +54 -14
+      1  package com.prizm.campaign.service;
+      2  
+      3 +import com.prizm.campaign.dto.FailureReason;                    
+      4  import com.prizm.campaign.dto.RedeemResponse;
+      5  import com.prizm.campaign.model.Campaign;
+      6  import com.prizm.campaign.model.Redemption;
+     ...
+       8  import com.prizm.campaign.repository.CampaignRepository;
+       9  import com.prizm.campaign.repository.RedemptionRepository;
+      10  import com.prizm.campaign.repository.VoucherRepository;
+      11 +import jakarta.persistence.EntityManager;                      
+      12 +import jakarta.persistence.PersistenceContext;                 
+      13  import org.slf4j.Logger;
+      14  import org.slf4j.LoggerFactory;
+      15  import org.springframework.beans.factory.annotation.Autowired;
+      16  import org.springframework.stereotype.Service;
+      17 +import org.springframework.transaction.support.TransactionTempl
+         +ate;                                                           
+      18  
+      19  import java.util.Date;
+      20  
+     ...
+      35      @Autowired
+      36      private AuditClient auditClient;
+      37  
+      38 +    @Autowired                                                 
+      39 +    private TransactionTemplate transactionTemplate;           
+      40 +                                                               
+      41 +    @PersistenceContext                                        
+      42 +    private EntityManager entityManager;                       
+      43 +                                                               
+      44      public RedeemResponse redeem(String code, String userId) {
+      45  
+      46 +        // All checks and writes run in one transaction holding
+         + a row lock on the campaign,                                   
+      47 +        // so concurrent redemptions can't overshoot stock or t
+         +he per-user limit.                                             
+      48 +        Redeemed redeemed = transactionTemplate.execute(status 
+         +-> redeemLocked(code, userId));                                
+      49 +                                                               
+      50 +        if (redeemed.response() != null) {                     
+      51 +            return redeemed.response();                        
+      52 +        }                                                      
+      53 +                                                               
+      54 +        // Audit runs after commit so a slow audit endpoint doe
+         +sn't hold the campaign lock.                                   
+      55 +        try {                                                  
+     … +77 lines (ctrl+o to expand)
+
+⏺ Now the tests and the README.
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service &&
+      cat > src/test/java/com/prizm/campaign/RedemptionLimitTest.java <<'EOF'
+      package com.priz…)
+  ⎿  The operation couldn’t be completed. Unable to locate a Java Runtime.
+     Please visit http://www.java.com for information on installing Java.
+  ⎿  Updated voucher-service/README.md +18
+      22  | GET | `/campaigns/{id}/stats` | Stock + redemption counts |
+      23  | GET | `/campaigns/by-client/{clientCode}/stats` | Same, per c
+          lient |
+      24  
+      25 +## Per-user redemption limit                                   
+      26 +                                                               
+      27 +Each campaign has `max_redemptions_per_user` (default `2`). A r
+         +edemption is rejected once the                                 
+      28 +user already holds that many redeemed vouchers in the campaign;
+         + vouchers that were later voided                               
+      29 +don't count. Rejections return `result: "FAILED"` with `reason:
+         + "USER_LIMIT_REACHED"`.                                        
+      30 +                                                               
+      31 +All failure responses carry a machine-readable `reason` alongsi
+         +de `message`:                                                  
+      32 +`VOUCHER_NOT_FOUND`, `VOUCHER_ALREADY_REDEEMED`, `VOUCHER_VOID`
+         +, `CAMPAIGN_INACTIVE`,                                         
+      33 +`CAMPAIGN_OUT_OF_STOCK`, `USER_LIMIT_REACHED`.                 
+      34 +                                                               
+      35 +`schema.sql` only covers the in-memory H2 DB. For a persistent 
+         +database, apply:                                               
+      36 +                                                               
+      37 +```sql                                                         
+      38 +ALTER TABLE campaign ADD COLUMN max_redemptions_per_user INT NO
+         +T NULL DEFAULT 2;                                              
+      39 +ALTER TABLE campaign ADD CONSTRAINT chk_campaign_max_redemption
+         +s CHECK (max_redemptions_per_user >= 1);                       
+      40 +CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+         +gn_id, user_id);                                               
+      41 +```                                                            
+      42 +                                                               
+      43  ## Sample data
+      44  
+      45  Campaign 1 (`ACME`, "Raya Flash Deal") — vouchers `RAYA-0001` …
+           `RAYA-0006`
+  ⎿  Created voucher-service/src/test/java/com/prizm/campaign/RedemptionLim
+     itTest.java +103
+        1 +package com.prizm.campaign;                                   
+        2 +                                                              
+        3 +import com.prizm.campaign.dto.FailureReason;                  
+        4 +import com.prizm.campaign.dto.RedeemResponse;                 
+        5 +import com.prizm.campaign.model.Campaign;                     
+        6 +import com.prizm.campaign.repository.CampaignRepository;      
+        7 +import com.prizm.campaign.repository.VoucherRepository;       
+        8 +import com.prizm.campaign.service.VoucherService;             
+        9 +import org.junit.jupiter.api.Test;                            
+       10 +import org.springframework.beans.factory.annotation.Autowired;
+       11 +import org.springframework.boot.test.context.SpringBootTest;  
+       12 +import org.springframework.transaction.annotation.Transactiona
+          +l;                                                            
+       13 +                                                              
+       14 +import static org.junit.jupiter.api.Assertions.*;             
+       15 +                                                              
+       16 +/**                                                           
+       17 + * Per-user redemption limit. Each test runs in a transaction 
+          +that is rolled back,                                          
+       18 + * so tests don't consume seed vouchers for each other.       
+       19 + *                                                            
+       20 + * Avoids RAYA-0001, which VoucherServiceTest redeems and comm
+          +its.                                                          
+       21 + */                                                           
+       22 +@SpringBootTest                                               
+       23 +@Transactional                                                
+       24 +class RedemptionLimitTest {                                   
+       25 +                                                              
+       26 +    @Autowired private VoucherService voucherService;         
+       27 +    @Autowired private CampaignRepository campaignRepository; 
+       28 +    @Autowired private VoucherRepository voucherRepository;   
+       29 +                                                              
+       30 +    @Test                                                     
+       31 +    void existingCampaignsDefaultToLimitOfTwo() {             
+       32 +        for (Campaign c : campaignRepository.findAll()) {     
+       33 +            assertEquals(2, c.getMaxRedemptionsPerUser(), "cam
+          +paign " + c.getId());                                         
+       34 +        }                                                     
+       35 +    }                                                         
+       36 +                                                              
+       37 +    @Test                                                     
+       38 +    void userIsRejectedAfterReachingLimit() {                 
+       39 +        assertEquals("OK", voucherService.redeem("RAYA-0002", 
+          +"limit-user").getResult());                                   
+       40 +        assertEquals("OK", voucherService.redeem("RAYA-0003", 
+          +"limit-user").getResult());                                   
+     … +63 lines (ctrl+o to expand)
+
+  Ran 1 shell command · 1 failed (ctrl+o to expand)
+
+⏺ Bash(export JAVA_HOME=/opt/homebrew/opt/openjdk@17 && $JAVA_HOME/bin/java
+      -version 2>&1 && ./gradlew test 2>&1 | tail -30)
+  ⎿  openjdk version "17.0.21.1" 2026-11-17
+     OpenJDK Runtime Environment Homebrew (build 17.0.21.1+0)
+     OpenJDK 64-Bit Server VM Homebrew (build 17.0.21.1+0, mixed mode, shar
+     … +21 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/build/resources/main/schema.sql +5 -1
+       8      client_code     VARCHAR(50)  NOT NULL,
+       9      total_stock     INT          NOT NULL,
+      10      remaining_stock INT          NOT NULL,
+      11 -    active          BOOLEAN      NOT NULL DEFAULT TRUE         
+      11 +    active          BOOLEAN      NOT NULL DEFAULT TRUE,        
+      12 +    -- max vouchers a single user may redeem in this campaign (
+         +voided vouchers don't count)                                   
+      13 +    max_redemptions_per_user INT NOT NULL DEFAULT 2 CHECK (max_
+         +redemptions_per_user >= 1)                                     
+      14  );
+      15  
+      16  CREATE TABLE voucher (
+     ...
+      29      user_id     VARCHAR(80) NOT NULL,
+      30      created_at  TIMESTAMP   NOT NULL
+      31  );
+      32 +                                                               
+      33 +CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+         +gn_id, user_id);                                               
+  ⎿  … +17 files changed
+     voucher-service/.gradle/8.7/checksums/checksums.lock
+     voucher-service/.gradle/8.7/checksums/md5-checksums.bin
+     voucher-service/.gradle/8.7/checksums/sha1-checksums.bin
+     +14 more
+  ⎿  (timeout 10m)
+
+⏺ Build passes. Next I'll confirm the new tests actually ran, then exercise the
+  live app, including concurrent requests.
+
+  Listed 1 directory (ctrl+o to expand)
+
+⏺ Bash(export JAVA_HOME=/opt/homebrew/opt/openjdk@17 && (./gradlew bootRun >
+      /private/tmp/claude-502/-Users-tansujing-Documents-GitHub-Voucher-service/
+      412de6ed-77d5-4a…)
+  ⎿  --- user-99 sequential
+     {
+       "result": "OK",
+     … +27 lines (ctrl+o to expand)
+  ⎿  5 files changed (binary, mode only or too large to show)
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.bin
+     +2 more
+  ⎿  (timeout 3m)
+⏺ Those responses have no reason field, and user-99's second redemption went
+  through. That means I'm hitting a different server already running on port
+  8080, not my build. Checking:
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Port 8080 already has an older bootRun of this project on it, started at
+  10:29, before this session. I'll leave it alone and start my build on port
+  8081.
+
+⏺ Bash(export JAVA_HOME=/opt/homebrew/opt/openjdk@17 &&
+      LOG=/private/tmp/claude-502/-Users-tansujing-Documents-GitHub-Voucher-serv
+      ice/412de6ed-77d5-4ac6-bd82-61ee8bfb7…)
+  ⎿  --- user-99 sequential (1 redeemed + 1 void in seed)
+     {
+       "result": "OK",
+     … +32 lines (ctrl+o to expand)
+  ⎿  4 files changed (binary, mode only or too large to show)
+     voucher-service/.gradle/8.7/checksums/checksums.lock
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.lock
+     +1 more
+  ⎿  (timeout 3m)
+
+⏺ All behaviour checks out on 8081. Stopping my server; the one on 8080 is
+  untouched.
+
+⏺ Bash(kill $(lsof -t -iTCP:8081 -sTCP:LISTEN); sleep 1; lsof -nP -iTCP:8081
+      -sTCP:LISTEN || echo "8081 stopped"; cd
+      /Users/tansujing/Documents/GitHub/Voucher-service…)
+  ⎿  8081 stopped
+      M voucher-service/README.md
+      M voucher-service/src/main/java/com/prizm/campaign/dto/RedeemResponse
+     … +14 lines (ctrl+o to expand)
+  ⎿  4 files changed (binary, mode only or too large to show)
+     voucher-service/.gradle/8.7/checksums/checksums.lock
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.lock
+     +1 more
+
+⏺ Each campaign now has a per-user redemption limit, defaulting to 2. A
+  redemption over the limit is rejected with reason: "USER_LIMIT_REACHED". All
+  11 tests pass (8 new, 3 existing), and the live app behaved correctly,
+  including under concurrent requests.
+
+  How it works
+  - Storage: a new max_redemptions_per_user column on campaign, INT NOT NULL 
+    DEFAULT 2 with a check that it's at least 1. Existing campaigns pick up 2
+    automatically. I also added an index on redemption(campaign_id, user_id) for
+    the count query.
+  - What counts: only redemptions whose voucher is still REDEEMED. Vouchers that
+    were later voided don't count, as you chose.
+  - Concurrency: redeem now runs in one transaction and locks the campaign row
+    while it checks status, stock and the limit. The audit call moved to after
+    the commit so a slow audit server doesn't hold the lock.
+  - Responses: every failure now includes a reason code next to message, such as
+    VOUCHER_NOT_FOUND or CAMPAIGN_OUT_OF_STOCK. HTTP 200 and result: "FAILED"
+    are unchanged, so current storefront callers keep working.
+  - Tests: RedemptionLimitTest covers the default limit, rejection at the limit,
+    voided vouchers not counting, the limit being per campaign and per user, a
+    campaign set to a higher limit, a rejection leaving stock untouched, and
+    reason codes on the existing failures. Each test rolls back, so they don't
+    affect each other.
+  - README: documents the feature and gives the ALTER TABLE statements for a
+    persistent database. schema.sql only rebuilds the in-memory H2 database.
+
+  Checked against the running app (port 8081)
+  - user-99 already had one redeemed and one voided voucher. Their next
+    redemption succeeded and the one after that was rejected with
+    USER_LIMIT_REACHED.
+  - One user sent 3 redemptions at the same time: 2 succeeded and 1 was rejected
+    with USER_LIMIT_REACHED.
+  - Two users redeemed the same code at the same time: one succeeded and the
+    other got VOUCHER_ALREADY_REDEEMED.
+
+  Things you should know
+  - Another server on port 8080: an older bootRun of this project, started at
+    10:29 before this session, is still running there. I didn't stop it and
+    tested on 8081 instead. Running the same requests against 8080 showed the
+    old code's race: both concurrent requests for MRDK-0001 succeeded, so one
+    voucher was redeemed twice. The new code prevents that.
+  - Locking cost: redemptions within one campaign now go through one at a time.
+    That should be fine at normal traffic, but a very busy campaign may queue
+    requests.
+  - Java setup: your shell has no default Java, so I ran Gradle with
+    JAVA_HOME=/opt/homebrew/opt/openjdk@17.
+
+  Existing problems, not fixed — your call
+  1. Audit API key in source control: it's hardcoded in AuditClient.java:17. It
+     should be rotated and moved to configuration. The audit HTTP call also has
+     no timeout.
+  2. Voiding a redeemed voucher: voidVoucher allows it but doesn't restore stock
+     or update the redemption record. It also has no audit or access control.
+     Under the new rule, voiding a redeemed voucher gives the user a slot back.
+  3. Tests depend on run order: the existing tests share one database and don't
+     roll back.
+  4. Missing records return a 500: findById(...).get() in VoucherService and
+     CampaignStatsService throws when a campaign doesn't exist. The stats code
+     also runs one query per voucher, and its redeemedCount includes voided
+     vouchers.
+  5. userId isn't validated: it can be blank, and the service trusts whatever
+     the caller sends.
+  6. No database constraints: voucher.code has no unique constraint, and there
+     are no foreign keys between the tables.
+
+  Nothing is committed yet. Should I commit this to main?
+
+✻ Churned for 2m 58s · done 11:32 AM
+
+❯ fix 2, 3,5                                                                    
+
+⏺ Here's how I'll fix each one:
+  - #2: voiding takes the same campaign lock as redeeming. Voiding a REDEEMED
+    voucher puts 1 back into stock and stamps the redemption row with a
+    voided_at time. Voiding an already-VOID voucher is rejected.
+  - #3: the existing tests roll back after each test.
+  - #5: an unknown campaign returns 404 instead of 500, and stats are computed
+    from one voucher query that counts only vouchers still REDEEMED.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Bash(python3 - <<'EOF'
+      p='java/com/prizm/campaign/service/VoucherService.java'…)
+  ⎿  diff --git a/voucher-service/src/main/resources/data.sql b/voucher-ser
+     vice/src/main/resources/data.sql
+     index 2bc0f81..ba34952 100644
+     … +10 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/dto/FailureRe
+     ason.java +1
+       5      VOUCHER_NOT_FOUND,
+       6      VOUCHER_ALREADY_REDEEMED,
+       7      VOUCHER_VOID,
+       8 +    CAMPAIGN_NOT_FOUND,                                        
+       9      CAMPAIGN_INACTIVE,
+      10      CAMPAIGN_OUT_OF_STOCK,
+      11      USER_LIMIT_REACHED
+  ⎿  Updated
+     voucher-service/src/main/java/com/prizm/campaign/model/Redemption.java
+     +6
+      23      @Column(name = "created_at")
+      24      private Date createdAt;
+      25  
+      26 +    /** Set when the redeemed voucher is later voided; the row 
+         +is kept as history. */                                         
+      27 +    @Column(name = "voided_at")                                
+      28 +    private Date voidedAt;                                     
+      29 +                                                               
+      30      public Redemption() {}
+      31  
+      32      public Redemption(Long voucherId, Long campaignId, String u
+          serId, Date createdAt) {
+     ...
+      41      public Long getCampaignId() { return campaignId; }
+      42      public String getUserId() { return userId; }
+      43      public Date getCreatedAt() { return createdAt; }
+      44 +    public Date getVoidedAt() { return voidedAt; }             
+      45 +    public void setVoidedAt(Date voidedAt) { this.voidedAt = vo
+         +idedAt; }                                                      
+      46  }
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/service/Vouch
+     erService.java +48 -2
+      17  import org.springframework.transaction.support.TransactionTempl
+          ate;
+      18  
+      19  import java.util.Date;
+      20 +import java.util.Optional;                                     
+      21  
+      22  @Service
+      23  public class VoucherService {
+     ...
+      71  
+      72          // Take the campaign lock before checking voucher statu
+          s: a concurrent redemption of the
+      73          // same code blocks here, then sees the committed REDEE
+          MED status after the refresh.
+      73 -        Campaign campaign = campaignRepository.findByIdForUpdat
+         -e(voucher.getCampaignId()).get();                              
+      74 +        Optional<Campaign> found = campaignRepository.findByIdF
+         +orUpdate(voucher.getCampaignId());                             
+      75 +        if (found.isEmpty()) {                                 
+      76 +            return new Redeemed(campaignNotFound(voucher), null
+         +, null, null);                                                 
+      77 +        }                                                      
+      78 +        Campaign campaign = found.get();                       
+      79          entityManager.refresh(voucher);
+      80  
+      81          if ("REDEEMED".equals(voucher.getStatus())) {
+     ...
+      122          }
+      123      }
+      124  
+      125 +    /**                                                       
+      126 +     * Voids a voucher. Voiding a REDEEMED voucher reverses th
+          +e redemption: one unit of stock goes                          
+      127 +     * back to the campaign and the redemption row is stamped 
+          +with voided_at (the user's slot under                         
+      128 +     * the per-user limit frees up because only REDEEMED vouch
+          +ers count).                                                   
+      129 +     */                                                       
+      130      public RedeemResponse voidVoucher(String code) {
+      131 +        return transactionTemplate.execute(status -> voidLocke
+          +d(code));                                                     
+      132 +    }                                                         
+      133 +                                                              
+      134 +    private RedeemResponse voidLocked(String code) {          
+      135          Voucher voucher = voucherRepository.findByCode(code);
+      136          if (voucher == null) {
+      137              return RedeemResponse.fail(FailureReason.VOUCHER_N
+           OT_FOUND, "Voucher not found");
+      138          }
+      139 +                                                              
+      140 +        // Same lock as redeem, so a void can't interleave wit
+          +h a redemption of this voucher.                               
+      141 +        Optional<Campaign> found = campaignRepository.findById
+          +ForUpdate(voucher.getCampaignId());                           
+      142 +        if (found.isEmpty()) {                                
+     … +34 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/main/resources/data.sql +3 -3
+      14    (8, 2, 'MRDK-0002', 'ACTIVE',   NULL,      NULL),
+      15    (9, 3, 'EXPD-0001', 'ACTIVE',   NULL,      NULL);
+      16  
+      17 -INSERT INTO redemption (voucher_id, campaign_id, user_id, creat
+         -ed_at) VALUES                                                  
+      18 -  (4, 1, 'user-99', '2026-06-01 10:15:00'),                    
+      19 -  (5, 1, 'user-99', '2026-06-02 09:40:00');                    
+      17 +INSERT INTO redemption (voucher_id, campaign_id, user_id, creat
+         +ed_at, voided_at) VALUES                                       
+      18 +  (4, 1, 'user-99', '2026-06-01 10:15:00', NULL),              
+      19 +  (5, 1, 'user-99', '2026-06-02 09:40:00', NULL);              
+  ⎿  Updated voucher-service/src/main/resources/schema.sql +2 -1
+      27      voucher_id  BIGINT      NOT NULL,
+      28      campaign_id BIGINT      NOT NULL,
+      29      user_id     VARCHAR(80) NOT NULL,
+      30 -    created_at  TIMESTAMP   NOT NULL                           
+      30 +    created_at  TIMESTAMP   NOT NULL,                          
+      31 +    voided_at   TIMESTAMP                                      
+      32  );
+      33  
+      34  CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+          gn_id, user_id);
+
+⏺ That data.sql edit does nothing, since voided_at is NULL either way. We also
+  don't know when RAYA-0005 was actually voided, so I'm reverting it.
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service &&
+      git checkout src/main/resources/data.sql && git status --short
+      src/main/resources)
+  ⎿  Updated 1 path from the index
+      M src/main/resources/schema.sql
+  ⎿  Updated voucher-service/src/main/resources/data.sql +3 -3
+  ⎿  (a git step in this command can move the working tree, so these may be
+     its changes, not edits) (ctrl+o to expand)
+
+⏺ Now #5, the stats service and the 404:
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service/src/
+      main/java/com/prizm/campaign && cat > service/CampaignStatsService.java
+      <<'EOF'
+      package…)
+  ⎿  (eval):70: no matches found: --include=*.java
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/service/Campa
+     ignStatsService.java +23 -19
+       4  import com.prizm.campaign.model.Campaign;
+       5  import com.prizm.campaign.model.Voucher;
+       6  import com.prizm.campaign.repository.CampaignRepository;
+       7 -import com.prizm.campaign.repository.RedemptionRepository;     
+       7  import com.prizm.campaign.repository.VoucherRepository;
+       8 +import org.springframework.http.HttpStatus;                    
+       9  import org.springframework.stereotype.Service;
+      10 +import org.springframework.web.server.ResponseStatusException; 
+      11  
+      12  import java.util.ArrayList;
+      13  import java.util.List;
+     ...
+      17  
+      18      private final CampaignRepository campaignRepository;
+      19      private final VoucherRepository voucherRepository;
+      19 -    private final RedemptionRepository redemptionRepository;   
+      20  
+      21      public CampaignStatsService(CampaignRepository campaignRepo
+          sitory,
+      22 -                                VoucherRepository voucherReposi
+         -tory,                                                          
+      23 -                                RedemptionRepository redemption
+         -Repository) {                                                  
+      22 +                                VoucherRepository voucherReposi
+         +tory) {                                                        
+      23          this.campaignRepository = campaignRepository;
+      24          this.voucherRepository = voucherRepository;
+      26 -        this.redemptionRepository = redemptionRepository;      
+      25      }
+      26  
+      27      public CampaignStats getStats(Long campaignId) {
+      30 -        Campaign campaign = campaignRepository.findById(campaig
+         -nId).get();                                                    
+      28 +        Campaign campaign = campaignRepository.findById(campaig
+         +nId)                                                           
+      29 +                .orElseThrow(() -> new ResponseStatusException(
+      30 +                        HttpStatus.NOT_FOUND, "Campaign " + cam
+         +paignId + " not found"));                                      
+      31 +        return buildStats(campaign);                           
+      32 +    }                                                          
+      33  
+      32 -        List<Voucher> vouchers = voucherRepository.findByCampai
+         -gnId(campaignId);                                              
+      34 +    public List<CampaignStats> getStatsForClient(String clientC
+         +ode) {                                                         
+      35 +        List<CampaignStats> out = new ArrayList<>();           
+      36 +        for (Campaign c : campaignRepository.findByClientCode(c
+         +lientCode)) {                                                  
+      37 +            out.add(buildStats(c));                            
+      38 +        }                                                      
+      39 +        return out;                                            
+     … +33 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both remaining .get() calls are guarded. Now the tests: rollback for the
+  existing class, plus new tests for void and stats.
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service/src/
+      test/java/com/prizm/campaign && python3 - <<'EOF'
+      p='VoucherServiceTest.java'…)
+  ⎿  BUILD SUCCESSFUL in 7s
+     testsuite name="com.prizm.campaign.CampaignStatsTest" tests="5" skippe
+     d="0" failures="0" errors="0"
+     … +6 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/build/resources/main/schema.sql +2 -1
+      27      voucher_id  BIGINT      NOT NULL,
+      28      campaign_id BIGINT      NOT NULL,
+      29      user_id     VARCHAR(80) NOT NULL,
+      30 -    created_at  TIMESTAMP   NOT NULL                           
+      30 +    created_at  TIMESTAMP   NOT NULL,                          
+      31 +    voided_at   TIMESTAMP                                      
+      32  );
+      33  
+      34  CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+          gn_id, user_id);
+  ⎿  Created voucher-service/src/test/java/com/prizm/campaign/CampaignStats
+     Test.java +70
+       1 +package com.prizm.campaign;                                    
+       2 +                                                               
+       3 +import com.prizm.campaign.dto.CampaignStats;                   
+       4 +import com.prizm.campaign.dto.FailureReason;                   
+       5 +import com.prizm.campaign.model.Voucher;                       
+       6 +import com.prizm.campaign.repository.VoucherRepository;        
+       7 +import com.prizm.campaign.service.CampaignStatsService;        
+       8 +import com.prizm.campaign.service.VoucherService;              
+       9 +import org.junit.jupiter.api.Test;                             
+      10 +import org.springframework.beans.factory.annotation.Autowired; 
+      11 +import org.springframework.boot.test.context.SpringBootTest;   
+      12 +import org.springframework.http.HttpStatus;                    
+      13 +import org.springframework.transaction.annotation.Transactional
+         +;                                                              
+      14 +import org.springframework.web.server.ResponseStatusException; 
+      15 +                                                               
+      16 +import static org.junit.jupiter.api.Assertions.*;              
+      17 +                                                               
+      18 +@SpringBootTest                                                
+      19 +@Transactional                                                 
+      20 +class CampaignStatsTest {                                      
+      21 +                                                               
+      22 +    @Autowired private CampaignStatsService statsService;      
+      23 +    @Autowired private VoucherService voucherService;          
+      24 +    @Autowired private VoucherRepository voucherRepository;    
+      25 +                                                               
+      26 +    @Test                                                      
+      27 +    void seedStatsExcludeVoidedVouchers() {                    
+      28 +        // Seed campaign 1: RAYA-0004 REDEEMED, RAYA-0005 VOID 
+         +(was redeemed), 4 ACTIVE.                                      
+      29 +        CampaignStats stats = statsService.getStats(1L);       
+      30 +        assertEquals(1, stats.getRedeemedCount());             
+      31 +        assertEquals(4, stats.getActiveVoucherCount());        
+      32 +    }                                                          
+      33 +                                                               
+      34 +    @Test                                                      
+      35 +    void statsReflectRedeemAndVoid() {                         
+      36 +        voucherService.redeem("RAYA-0002", "stats-user");      
+      37 +        assertEquals(2, statsService.getStats(1L).getRedeemedCo
+         +unt());                                                        
+      38 +                                                               
+      39 +        voucherService.voidVoucher("RAYA-0002");               
+      40 +        CampaignStats stats = statsService.getStats(1L);       
+     … +30 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/test/java/com/prizm/campaign/RedemptionLim
+     itTest.java -2
+      16  /**
+      17   * Per-user redemption limit. Each test runs in a transaction t
+          hat is rolled back,
+      18   * so tests don't consume seed vouchers for each other.
+      19 - *                                                             
+      20 - * Avoids RAYA-0001, which VoucherServiceTest redeems and commi
+         -ts.                                                            
+      19   */
+      20  @SpringBootTest
+      21  @Transactional
+  ⎿  Created
+     voucher-service/src/test/java/com/prizm/campaign/VoidVoucherTest.java
+     +84
+       1 +package com.prizm.campaign;                                    
+       2 +                                                               
+       3 +import com.prizm.campaign.dto.FailureReason;                   
+       4 +import com.prizm.campaign.dto.RedeemResponse;                  
+       5 +import com.prizm.campaign.model.Redemption;                    
+       6 +import com.prizm.campaign.repository.CampaignRepository;       
+       7 +import com.prizm.campaign.repository.RedemptionRepository;     
+       8 +import com.prizm.campaign.repository.VoucherRepository;        
+       9 +import com.prizm.campaign.service.VoucherService;              
+      10 +import org.junit.jupiter.api.Test;                             
+      11 +import org.springframework.beans.factory.annotation.Autowired; 
+      12 +import org.springframework.boot.test.context.SpringBootTest;   
+      13 +import org.springframework.transaction.annotation.Transactional
+         +;                                                              
+      14 +                                                               
+      15 +import java.util.List;                                         
+      16 +                                                               
+      17 +import static org.junit.jupiter.api.Assertions.*;              
+      18 +                                                               
+      19 +@SpringBootTest                                                
+      20 +@Transactional                                                 
+      21 +class VoidVoucherTest {                                        
+      22 +                                                               
+      23 +    @Autowired private VoucherService voucherService;          
+      24 +    @Autowired private CampaignRepository campaignRepository;  
+      25 +    @Autowired private VoucherRepository voucherRepository;    
+      26 +    @Autowired private RedemptionRepository redemptionRepositor
+         +y;                                                             
+      27 +                                                               
+      28 +    private int stock(long campaignId) {                       
+      29 +        return campaignRepository.findById(campaignId).get().ge
+         +tRemainingStock();                                             
+      30 +    }                                                          
+      31 +                                                               
+      32 +    @Test                                                      
+      33 +    void voidingRedeemedVoucherRestoresStockAndMarksRedemption(
+         +) {                                                            
+      34 +        voucherService.redeem("RAYA-0002", "void-user");       
+      35 +        int before = stock(1L);                                
+      36 +                                                               
+      37 +        RedeemResponse res = voucherService.voidVoucher("RAYA-0
+         +002");                                                         
+      38 +                                                               
+      39 +        assertEquals("OK", res.getResult());                   
+      40 +        assertEquals(before + 1, stock(1L));                   
+     … +44 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/test/java/com/prizm/campaign/VoucherServic
+     eTest.java +2
+       5  import org.junit.jupiter.api.Test;
+       6  import org.springframework.beans.factory.annotation.Autowired;
+       7  import org.springframework.boot.test.context.SpringBootTest;
+       8 +import org.springframework.transaction.annotation.Transactional
+         +;                                                              
+       9  
+      10  import static org.junit.jupiter.api.Assertions.assertEquals;
+      11  
+      12  @SpringBootTest
+      13 +@Transactional // roll back after each test so tests don't depe
+         +nd on run order                                                
+      14  class VoucherServiceTest {
+      15  
+      16      @Autowired
+  ⎿  … +10 files changed
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.bin
+     +7 more
+  ⎿  (timeout 10m)
+
+⏺ All 21 tests pass. Next I'll update the README and check the 404 and void
+  behaviour against the live app.
+
+⏺ Bash(python3 - <<'EOF'
+      p='README.md'…)
+  ⎿  {"timestamp":"2026-12-02T03:41:21.908+00:00","status":404,"error":"Not
+      Found","path":"/campaigns/999/stats"} [404]
+     {
+     … +29 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/README.md +11 -3
+      18  | Method | Path | Notes |
+      19  |---|---|---|
+      20  | POST | `/vouchers/{code}/redeem?userId=...` | Redeem a vouche
+          r |
+      21 -| POST | `/vouchers/{code}/void` | Mark a voucher void |       
+      22 -| GET | `/campaigns/{id}/stats` | Stock + redemption counts |  
+      21 +| POST | `/vouchers/{code}/void` | Mark a voucher void; voiding
+         + a redeemed voucher returns its stock unit |                   
+      22 +| GET | `/campaigns/{id}/stats` | Stock + redemption counts (40
+         +4 if unknown) |                                                
+      23  | GET | `/campaigns/by-client/{clientCode}/stats` | Same, per c
+          lient |
+      24  
+      25  ## Per-user redemption limit
+     ...
+      30  
+      31  All failure responses carry a machine-readable `reason` alongsi
+          de `message`:
+      32  `VOUCHER_NOT_FOUND`, `VOUCHER_ALREADY_REDEEMED`, `VOUCHER_VOID`
+          , `CAMPAIGN_INACTIVE`,
+      33 -`CAMPAIGN_OUT_OF_STOCK`, `USER_LIMIT_REACHED`.                 
+      33 +`CAMPAIGN_NOT_FOUND`, `CAMPAIGN_OUT_OF_STOCK`, `USER_LIMIT_REAC
+         +HED`.                                                          
+      34 +                                                               
+      35 +## Voiding                                                     
+      36 +                                                               
+      37 +Voiding a `REDEEMED` voucher reverses the redemption: the campa
+         +ign's `remaining_stock` goes up                                
+      38 +by one, the redemption row is kept as history with `voided_at` 
+         +set, and the voucher no longer                                 
+      39 +counts toward the user's limit. Voiding an `ACTIVE` voucher doe
+         +sn't change stock. Voiding an                                  
+      40 +already-`VOID` voucher fails with `VOUCHER_VOID`.              
+      41  
+      42  `schema.sql` only covers the in-memory H2 DB. For a persistent 
+          database, apply:
+      43  
+     ...
+      45  ALTER TABLE campaign ADD COLUMN max_redemptions_per_user INT NO
+          T NULL DEFAULT 2;
+      46  ALTER TABLE campaign ADD CONSTRAINT chk_campaign_max_redemption
+          s CHECK (max_redemptions_per_user >= 1);
+      47  CREATE INDEX idx_redemption_campaign_user ON redemption (campai
+          gn_id, user_id);
+      48 +ALTER TABLE redemption ADD COLUMN voided_at TIMESTAMP;         
+      49  ```
+      50  
+      51  ## Sample data
+  ⎿  … +5 files changed
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.bin
+     +2 more
+
+⏺ The live check showed that campaign 1's seed data has remaining_stock equal to
+  total_stock (100) despite two redemptions, so voiding RAYA-0004 pushed stock
+  above the total. I'll cap the restore at total_stock and log a warning
+  whenever the cap applies. · summary
+
+⏺ Update(voucher-service/src/main/java/com/prizm/campaign/service/VoucherService
+        .java)
+  ⎿  Added 9 lines, removed 2 lines
+      150          }
+      151  
+      152          if ("REDEEMED".equals(voucher.getStatus())) {
+      153 -            campaign.setRemainingStock(campaign.getRemainingSt
+          -ock() + 1);                                                   
+      154 -            campaignRepository.save(campaign);                
+      153 +            // Never restore above total_stock: if stock count
+          +s were already inconsistent                                   
+      154 +            // (e.g. edited by hand), keep the invariant remai
+          +ning <= total.                                                
+      155 +            if (campaign.getRemainingStock() < campaign.getTot
+          +alStock()) {                                                  
+      156 +                campaign.setRemainingStock(campaign.getRemaini
+          +ngStock() + 1);                                               
+      157 +                campaignRepository.save(campaign);            
+      158 +            } else {                                          
+      159 +                log.warn("campaign {} already at total stock; 
+          +not restoring stock for voided voucher {}",                   
+      160 +                        campaign.getId(), voucher.getCode()); 
+      161 +            }                                                 
+      162  
+      163              Date now = new Date();
+      164              for (Redemption r : redemptionRepository.findByVou
+           cherId(voucher.getId())) {
+
+⏺ Update(voucher-service/src/test/java/com/prizm/campaign/VoidVoucherTest.java)
+  ⎿  Added 10 lines
+      47      }
+      48  
+      49      @Test
+      50 +    void voidingNeverRaisesStockAboveTotal() {                 
+      51 +        // Seed campaign 1 is already at remaining == total des
+         +pite RAYA-0004 being redeemed.                                 
+      52 +        assertEquals(campaignRepository.findById(1L).get().getT
+         +otalStock(), stock(1L));                                       
+      53 +                                                               
+      54 +        assertEquals("OK", voucherService.voidVoucher("RAYA-000
+         +4").getResult());                                              
+      55 +                                                               
+      56 +        assertEquals(campaignRepository.findById(1L).get().getT
+         +otalStock(), stock(1L));                                       
+      57 +    }                                                          
+      58 +                                                               
+      59 +    @Test                                                      
+      60      void voidingActiveVoucherLeavesStockUnchanged() {
+      61          int before = stock(1L);
+      62  
+
+⏺ Bash(export JAVA_HOME=/opt/homebrew/opt/openjdk@17 && ./gradlew test 2>&1 |
+      grep -E "FAILED|BUILD" ; grep -ho 'testsuite name="[^"]*" tests="[0-9]*"
+      skipped="[0-9]*"…)
+  ⎿  BUILD SUCCESSFUL in 7s
+     testsuite name="com.prizm.campaign.CampaignStatsTest" tests="5" skippe
+     d="0" failures="0" errors="0"
+     … +6 lines (ctrl+o to expand)
+  ⎿  8 files changed (binary, mode only or too large to show)
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.bin
+     +5 more
+  ⎿  (timeout 10m)
+
+⏺ Bash(sed -i '' 's/by one, the redemption row/by one (never above
+      `total_stock`), the redemption row/' README.md && grep -n "never above"
+      README.md && cd .. && git st…)
+  ⎿  38:by one (never above `total_stock`), the redemption row is kept as h
+     istory with `voided_at` set, and the voucher no longer
+      M voucher-service/README.md
+     … +17 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/README.md +1 -1
+      35  ## Voiding
+      36  
+      37  Voiding a `REDEEMED` voucher reverses the redemption: the campa
+          ign's `remaining_stock` goes up
+      38 -by one, the redemption row is kept as history with `voided_at` 
+         -set, and the voucher no longer                                 
+      38 +by one (never above `total_stock`), the redemption row is kept 
+         +as history with `voided_at` set, and the voucher no longer     
+      39  counts toward the user's limit. Voiding an `ACTIVE` voucher doe
+          sn't change stock. Voiding an
+      40  already-`VOID` voucher fails with `VOUCHER_VOID`.
+      41  
+
+⏺ Issues 2, 3 and 5 are fixed, with one gap in #2 (below). All 22 tests pass,
+  and I checked the 404 and voiding against the live app on port 8081.
+
+  #2 – Voiding
+  - Same lock as redeeming: a void and a redeem of the same voucher can no
+    longer run at the same moment.
+  - Voiding a REDEEMED voucher:
+    - Puts 1 back into the campaign's stock.
+    - Keeps the redemption record as history and stamps it with a new voided_at
+      time.
+    - Frees one of the user's slots under the limit.
+  - Voiding an ACTIVE voucher: stock is unchanged.
+  - Voiding a voucher that's already VOID: rejected with VOUCHER_VOID.
+  - Not fixed: void still has no audit event and no access check. AuditClient
+    only knows the redemption event, and I don't know the audit API's format for
+    other events. There's also no auth layer anywhere in the service to hook
+    into.
+
+  #3 – Test isolation: VoucherServiceTest now rolls back after each test. The
+  new test classes roll back too, so the order they run in no longer matters.
+
+  #5 – Missing records and stats
+  - GET /campaigns/{id}/stats for an unknown campaign returns 404 instead
+    of 500.
+  - A voucher pointing at a campaign that doesn't exist now fails cleanly with
+    the new reason CAMPAIGN_NOT_FOUND, for both redeem and void. It logs an
+    error instead of throwing a 500.
+  - Stats now use one voucher query per campaign instead of one per voucher.
+  - redeemedCount counts only vouchers that are still REDEEMED. For campaign 1's
+    seed data it goes from 2 to 1.
+
+  Decision for you: inconsistent stock data
+  The live check showed that campaign 1's seed data has remaining_stock equal to
+  total_stock (100), even though two vouchers were redeemed. Voiding RAYA-0004
+  pushed stock to 101, above the total.
+
+  I capped the restore so stock never goes above total_stock, and a warning is
+  logged when the cap applies. If production campaigns have the same mismatch,
+  stock counts there were already wrong before this change. You may want to
+  check production data and fix data.sql. Campaign 1's remaining_stock should
+  arguably be 99, since one of user-99's two redemptions was later voided.
+
+  Schema changes for a persistent database: voided_at is a new column on
+  redemption. Its ALTER TABLE is in the README with the others.
+
+  Still open from the earlier list: #1 (the audit API key in source control), #4
+  (the missing-campaign 500s in the original code), #6 (userId isn't validated)
+  and #7 (no unique or foreign-key constraints). Nothing is committed. Should I
+  commit to main?
+
+✻ Sautéed for 2m 0s · done 11:41 AM
+
+❯ ok commit to main                                                             
+⏺ Before committing I re-read my numbering and found a mistake. In the summary
+  you replied to, #5 was "userId isn't validated". I instead worked from the
+  plan's numbering, where #5 was missing records and stats. So I fixed missing
+  records and stats (#4 in that summary) and haven't done userId validation. You
+  approved the commit after seeing the work described, so I'll commit it as is
+  and flag the gap below.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I committed everything to main as 5c405ee ("Add per-user redemption limit per
+  campaign"). I haven't pushed.
+
+  Numbering mix-up: you asked for #5, which was userId validation, and that's
+  still not done. Instead I fixed the missing-record 500s and the stats problems
+  (#4 in that summary). That work is tested and in the commit, and the commit
+  message describes it accurately.
+
+  Corrected list of what's still open:
+  1. The audit API key is hardcoded in source control, and the audit call has no
+     timeout.
+  2. Void has no audit event and no access check.
+  3. userId isn't validated: it can be blank, and the service trusts whatever
+     the caller sends.
+  4. No unique constraint on voucher.code, and no foreign keys between the
+     tables.
+
+  For userId validation, I'd reject a blank or over-80-character userId with
+  HTTP 400. 80 characters is the column's size. That's a small, separate commit.
+  Should I do it?
+
+✻ Sautéed for 15s · done 11:45 AM
+
+❯ /goal Run code review passes and fix real issues until the code is reasonably 
+  clean.                                                                        
+  - Each pass: re-read the code fresh; don't assume earlier passes were right.  
+  - Verify each finding before acting on it. Skip anything that doesn't hold    
+  up.                                                                           
+  - Fix only what's in scope. Don't refactor, add features, or change unrelated 
+  code.                                                                         
+  - Keep fixes simple. No over-engineering.                                     
+  - Keep a short log of decisions made; don't reopen them.                      
+  - Run tests after fixes if available.                                         
+    Stop when remaining findings are only style/comments/nitpicks, or when      
+  findings start repeating.                                                     
+
+⏺ I'll run review passes over this session's changes (commit 5c405ee) and the
+  code they touch. Pass 1 starts with a fresh read.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Pass 1 turned up one real issue: redeemLocked reads the voucher before taking
+  the campaign lock, so under MySQL's default REPEATABLE READ the snapshot goes
+  stale and can allow double redemptions or going over the per-user limit. H2
+  and Postgres default to READ COMMITTED and are safe, but I'll pin these
+  transactions to READ COMMITTED since the production database isn't specified. 
+  · summary
+
+⏺ Bash(python3 - <<'EOF'
+      p='src/main/java/com/prizm/campaign/service/VoucherService.java'…)
+  ⎿  BUILD SUCCESSFUL in 7s
+     testsuite name="com.prizm.campaign.CampaignStatsTest" tests="5" skippe
+     d="0" failures="0" errors="0"
+     … +6 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/service/Vouch
+     erService.java +10 -2
+      14  import org.slf4j.LoggerFactory;
+      15  import org.springframework.beans.factory.annotation.Autowired;
+      16  import org.springframework.stereotype.Service;
+      17 +import org.springframework.transaction.PlatformTransactionManag
+         +er;                                                            
+      18 +import org.springframework.transaction.TransactionDefinition;  
+      19  import org.springframework.transaction.support.TransactionTempl
+          ate;
+      20  
+      21  import java.util.Date;
+     ...
+      38      @Autowired
+      39      private AuditClient auditClient;
+      40  
+      39 -    @Autowired                                                 
+      40 -    private TransactionTemplate transactionTemplate;           
+      41 +    private final TransactionTemplate transactionTemplate;     
+      42  
+      43      @PersistenceContext
+      44      private EntityManager entityManager;
+      45  
+      46 +    public VoucherService(PlatformTransactionManager transactio
+         +nManager) {                                                    
+      47 +        // READ COMMITTED explicitly: the voucher is read befor
+         +e the campaign lock is taken, and under                        
+      48 +        // REPEATABLE READ (e.g. MySQL's default) the post-lock
+         + re-reads would see that stale snapshot.                       
+      49 +        this.transactionTemplate = new TransactionTemplate(tran
+         +sactionManager);                                               
+      50 +        this.transactionTemplate.setIsolationLevel(TransactionD
+         +efinition.ISOLATION_READ_COMMITTED);                           
+      51 +    }                                                          
+      52 +                                                               
+      53      public RedeemResponse redeem(String code, String userId) {
+      54  
+      55          // All checks and writes run in one transaction holding
+           a row lock on the campaign,
+  ⎿  … +8 files changed
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.bin
+     +5 more
+  ⎿  (timeout 10m)
+
+⏺ Tests pass. Pass 2 is a fresh read of the whole diff against the original
+  commit.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ The second pass over the full diff turned up nothing new, so I'm now checking
+  the open-in-view transaction path live over HTTP, since the tests only call
+  the service directly. · summary
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service &&
+      export JAVA_HOME=/opt/homebrew/opt/openjdk@17;
+      LOG=/private/tmp/claude-502/-Users-tansuj…)
+  ⎿  {
+       "result": "OK",
+       "voucherCode": "RAYA-0001",
+     … +24 lines (ctrl+o to expand)
+  ⎿  5 files changed (binary, mode only or too large to show)
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     voucher-service/.gradle/8.7/fileHashes/fileHashes.bin
+     +2 more
+  ⎿  (timeout 3m)
+
+⏺ The review is done. Pass 1 found one real issue, which I fixed. Pass 2 found
+  nothing new, so I stopped. All 22 tests pass, and a live check over HTTP
+  behaves correctly.
+
+  Decision log
+
+  #: 1
+  Finding: Redeem and void read the voucher before taking the campaign lock.
+    Under REPEATABLE READ (MySQL's default), the re-reads after the lock would
+    see that old snapshot. That would let one code be redeemed twice and let a
+    user go over the limit.
+  Decision: Fixed: VoucherService now builds its own transaction template
+    pinned to READ COMMITTED. H2 and Postgres already behave this way, so
+    nothing changes on today's setup.
+  ────────────────────────────────────────
+  #: 2
+  Finding: Could the campaign lock return a stale campaign?
+  Decision: Not a problem: nothing loads the campaign earlier in the request.
+  ────────────────────────────────────────
+  #: 3
+  Finding: Does the count query include voided redemptions?
+  Decision: Correct as is: it counts only vouchers still REDEEMED.
+  ────────────────────────────────────────
+  #: 4
+  Finding: Stats rewrite and README
+  Decision: Correct. The redeemedCount change was already decided.
+  ────────────────────────────────────────
+  #: 5
+  Finding: Does the fixed isolation level still work over HTTP?
+  Decision: Verified on port 8081: limit reached, 3 parallel requests giving 2
+    OK and 1 rejected, the same code twice giving 1 OK and 1 rejected, and
+    void all work.
+
+  The "audit call failed" lines in the server log are expected: the internal
+  audit host isn't reachable from here.
+
+  The fix is in VoucherService.java and is not committed yet. Should I commit it
+  to main?
+
+✻ Brewed for 1m 11s · done 11:46 AM
+
+❯ commit to main                                                                
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I committed the fix to main as 60f630f ("Pin redeem/void transactions to READ
+  COMMITTED"). Nothing is left uncommitted, and I haven't pushed.
+
+  Main now has two commits from this session: 5c405ee, the per-user limit plus
+  the void and stats fixes, and 60f630f, this isolation fix.
+
+✻ Cooked for 4s · done 11:48 AM
+
+❯ tansujing@Mac voucher-service % ./gradlew bootRun                             
+                                                                                
+  > Task :bootRun FAILED                                                        
+                                                                                
+    .   ____          _            __ _ _                                       
+   /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \                                      
+  ( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \                                     
+   \\/  ___)| |_)| | | | | || (_| |  ) ) ) )                                    
+    '  |____| .__|_| |_|_| |_\__, | / / / /                                     
+   =========|_|==============|___/=/_/_/_/                                      
+   :: Spring Boot ::                (v3.2.5)                                    
+                                                                                
+  2026-12-02T11:58:44.445+08:00  INFO 8928 --- [           main]                
+  com.prizm.campaign.CampaignApplication   : Starting CampaignApplication using 
+  Java 17.0.21.1 with PID 8928 (/Users/tansujing/Documents/GitHub/Voucher-serv  
+  ice/voucher-service/build/classes/java/main started by tansujing in           
+  /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service)            
+  2026-12-02T11:58:44.446+08:00  INFO 8928 --- [           main]                
+  com.prizm.campaign.CampaignApplication   : No active profile set, falling     
+  back to 1 default profile: "default"                                          
+  2026-12-02T11:58:44.588+08:00  INFO 8928 --- [           main]                
+  .s.d.r.c.RepositoryConfigurationDelegate : Bootstrapping Spring Data JPA      
+  repositories in DEFAULT mode.                                                 
+  2026-12-02T11:58:44.604+08:00  INFO 8928 --- [           main]                
+  .s.d.r.c.RepositoryConfigurationDelegate : Finished Spring Data repository    
+  scanning in 14 ms. Found 3 JPA repository interfaces.                         
+  2026-12-02T11:58:44.717+08:00  INFO 8928 --- [           main]                
+  o.s.b.w.embedded.tomcat.TomcatWebServer  : Tomcat initialized with port 8080  
+  (http)                                                                        
+  2026-12-02T11:58:44.720+08:00  INFO 8928 --- [           main]                
+  o.apache.catalina.core.StandardService   : Starting service [Tomcat]          
+  2026-12-02T11:58:44.720+08:00  INFO 8928 --- [           main]                
+  o.apache.catalina.core.StandardEngine    : Starting Servlet engine: [Apache   
+  Tomcat/10.1.20]                                                               
+  2026-12-02T11:58:44.733+08:00  INFO 8928 --- [           main]                
+  o.a.c.c.C.[Tomcat].[localhost].[/]       : Initializing Spring embedded       
+  WebApplicationContext                                                         
+  2026-12-02T11:58:44.733+08:00  INFO 8928 --- [           main]                
+  w.s.c.ServletWebServerApplicationContext : Root WebApplicationContext:        
+  initialization completed in 275 ms                                            
+  2026-12-02T11:58:44.762+08:00  INFO 8928 --- [           main]                
+  com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Starting...         
+  2026-12-02T11:58:44.804+08:00  INFO 8928 --- [           main]                
+  com.zaxxer.hikari.pool.HikariPool        : HikariPool-1 - Added connection    
+  conn0: url=jdbc:h2:mem:campaigndb user=SA                                     
+  2026-12-02T11:58:44.804+08:00  INFO 8928 --- [           main]                
+  com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Start completed.    
+  2026-12-02T11:58:44.826+08:00  INFO 8928 --- [           main]                
+  o.hibernate.jpa.internal.util.LogHelper  : HHH000204: Processing              
+  PersistenceUnitInfo [name: default]                                           
+  2026-12-02T11:58:44.837+08:00  INFO 8928 --- [           main]                
+  org.hibernate.Version                    : HHH000412: Hibernate ORM core      
+  version 6.4.4.Final                                                           
+  2026-12-02T11:58:44.844+08:00  INFO 8928 --- [           main]                
+  o.h.c.internal.RegionFactoryInitiator    : HHH000026: Second-level cache      
+  disabled                                                                      
+  2026-12-02T11:58:44.895+08:00  INFO 8928 --- [           main]                
+  o.s.o.j.p.SpringPersistenceUnitInfo      : No LoadTimeWeaver setup: ignoring  
+  JPA class transformer                                                         
+  2026-12-02T11:58:45.103+08:00  INFO 8928 --- [           main]                
+  o.h.e.t.j.p.i.JtaPlatformInitiator       : HHH000489: No JTA platform         
+  available (set 'hibernate.transaction.jta.platform' to enable JTA platform    
+  integration)                                                                  
+  2026-12-02T11:58:45.104+08:00  INFO 8928 --- [           main]                
+  j.LocalContainerEntityManagerFactoryBean : Initialized JPA                    
+  EntityManagerFactory for persistence unit 'default'                           
+  2026-12-02T11:58:45.165+08:00  INFO 8928 --- [           main]                
+  o.s.d.j.r.query.QueryEnhancerFactory     : Hibernate is in classpath; If      
+  applicable, HQL parser will be used.                                          
+  2026-12-02T11:58:45.279+08:00  WARN 8928 --- [           main]                
+  JpaBaseConfiguration$JpaWebConfiguration : spring.jpa.open-in-view is enabled 
+  by default. Therefore, database queries may be performed during view          
+  rendering. Explicitly configure spring.jpa.open-in-view to disable this       
+  warning                                                                       
+  2026-12-02T11:58:45.356+08:00  WARN 8928 --- [           main]                
+  ConfigServletWebServerApplicationContext : Exception encountered during       
+  context initialization - cancelling refresh attempt:                          
+  org.springframework.context.ApplicationContextException: Failed to start bean 
+  'webServerStartStop'                                                          
+  2026-12-02T11:58:45.357+08:00  INFO 8928 --- [           main]                
+  j.LocalContainerEntityManagerFactoryBean : Closing JPA EntityManagerFactory   
+  for persistence unit 'default'                                                
+  2026-12-02T11:58:45.357+08:00  INFO 8928 --- [           main]                
+  com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Shutdown            
+  initiated...                                                                  
+  2026-12-02T11:58:45.358+08:00  INFO 8928 --- [           main]                
+  com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Shutdown completed. 
+  2026-12-02T11:58:45.361+08:00  INFO 8928 --- [           main]                
+  .s.b.a.l.ConditionEvaluationReportLogger :                                    
+                                                                                
+  Error starting ApplicationContext. To display the condition evaluation report 
+  re-run your application with 'debug' enabled.                                 
+  2026-12-02T11:58:45.365+08:00 ERROR 8928 --- [           main]                
+  o.s.b.d.LoggingFailureAnalysisReporter   :                                    
+                                                                                
+  ***************************                                                   
+  APPLICATION FAILED TO START                                                   
+  ***************************                                                   
+                                                                                
+  Description:                                                                  
+                                                                                
+  Web server failed to start. Port 8080 was already in use.                     
+                                                                                
+  Action:                                                                       
+                                                                                
+  Identify and stop the process that's listening on port 8080 or configure this 
+  application to listen on another port.                                        
+                                                                                
+                                                                                
+  FAILURE: Build failed with an exception.                                      
+                                                                                
+  * What went wrong:                                                            
+  Execution failed for task ':bootRun'.                                         
+  > Process 'command '/opt/homebrew/Cellar/openjdk@17/17.0.21.1/libexec/openjdk 
+  .jdk/Contents/Home/bin/java'' finished with non-zero exit value 1             
+                                                                                
+  * Try:                                                                        
+  > Run with --stacktrace option to get the stack trace.                        
+  > Run with --info or --debug option to get more log output.                   
+  > Run with --scan to get full insights.                                       
+  > Get more help at https://help.gradle.org.                                   
+                                                                                
+  BUILD FAILED in 1s                                                            
+  4 actionable tasks: 1 executed, 3 up-to-date                                  
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Your new run failed only because port 8080 is taken. An older bootRun of this
+  project (PID 6251) has been holding it since 10:29 this morning. It started
+  before any of today's changes, so it's running the old code. It's the same
+  instance I noticed earlier and left alone. It was launched through Gradle, so
+  it may still be open in another terminal tab.
+
+  To stop it and start the current code:
+
+  kill 6251
+  ./gradlew bootRun
+
+  If it's in a terminal tab you can find, pressing Ctrl+C there works too. If
+  you want to keep it running, start the new one on another port instead:
+
+  ./gradlew bootRun --args='--server.port=8081'
+
+  I can stop PID 6251 for you if you'd like.
+
+✻ Cooked for 8s · done 11:59 AM
+
+⏺ Background command "Start app with ./gradlew bootRun using Homebrew Java"
+  failed with exit code 1
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+⏺ A background task that failed just reported in. It came from a different 
+  Claude Code session (ID 8dce7e2b…), not this one. That session had tried to
+  start the app with ./gradlew bootRun, and its output file contains only
+  [exited with code 1], so I can't tell why it failed. The likely cause is the
+  same port 8080 clash, but that's a guess.
+
+  That other session may also be where the 10:29 instance (PID 6251) came from.
+  Nothing has changed here: PID 6251 is still on port 8080, and I haven't
+  stopped it. Run kill 6251 and then ./gradlew bootRun, or tell me to stop it
+  for you.
+
+✻ Worked for 7s · done 11:59 AM
+
+❯ For userId validation, I'd reject a blank or over-80-character userId with    
+  HTTP 400. 80 characters is the column's size. That's a small, separate        
+  commit. Should I do it? do this                                               
+
+⏺ Adding the validation now. Spring 6.1 can check constraint annotations on
+  controller parameters by itself, so this needs no new config.
+
+⏺ Bash(cd /Users/tansujing/Documents/GitHub/Voucher-service/voucher-service &&
+      python3 - <<'EOF'
+      p='src/main/java/com/prizm/campaign/controller/VoucherController.java'…)
+  ⎿  BUILD SUCCESSFUL in 9s
+     testsuite name="com.prizm.campaign.CampaignStatsTest" tests="5" skippe
+     d="0" failures="0" errors="0"
+     … +8 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/src/main/java/com/prizm/campaign/controller/Vo
+     ucherController.java +4 -1
+      2  
+      3  import com.prizm.campaign.dto.RedeemResponse;
+      4  import com.prizm.campaign.service.VoucherService;
+      5 +import jakarta.validation.constraints.NotBlank;                 
+      6 +import jakarta.validation.constraints.Size;                     
+      7  import org.springframework.beans.factory.annotation.Autowired;
+      8  import org.springframework.web.bind.annotation.*;
+      9  
+     ...
+      16  
+      17      @PostMapping("/{code}/redeem")
+      18      public RedeemResponse redeem(@PathVariable String code,
+      17 -                                 @RequestParam String userId) {
+      19 +                                 // 80 = redemption.user_id / v
+         +oucher.redeemed_by column size                                 
+      20 +                                 @RequestParam @NotBlank @Size(
+         +max = 80) String userId) {                                     
+      21          return voucherService.redeem(code, userId);
+      22      }
+      23  
+  ⎿  Created voucher-service/src/test/java/com/prizm/campaign/RedeemValidat
+     ionTest.java +51
+       1 +package com.prizm.campaign;                                    
+       2 +                                                               
+       3 +import org.junit.jupiter.api.Test;                             
+       4 +import org.springframework.beans.factory.annotation.Autowired; 
+       5 +import org.springframework.boot.test.autoconfigure.web.servlet.
+         +AutoConfigureMockMvc;                                          
+       6 +import org.springframework.boot.test.context.SpringBootTest;   
+       7 +import org.springframework.test.web.servlet.MockMvc;           
+       8 +import org.springframework.transaction.annotation.Transactional
+         +;                                                              
+       9 +                                                               
+      10 +import static org.springframework.test.web.servlet.request.Mock
+         +MvcRequestBuilders.post;                                       
+      11 +import static org.springframework.test.web.servlet.result.MockM
+         +vcResultMatchers.jsonPath;                                     
+      12 +import static org.springframework.test.web.servlet.result.MockM
+         +vcResultMatchers.status;                                       
+      13 +                                                               
+      14 +@SpringBootTest                                                
+      15 +@AutoConfigureMockMvc                                          
+      16 +@Transactional                                                 
+      17 +class RedeemValidationTest {                                   
+      18 +                                                               
+      19 +    @Autowired private MockMvc mvc;                            
+      20 +                                                               
+      21 +    @Test                                                      
+      22 +    void blankUserIdIsRejected() throws Exception {            
+      23 +        mvc.perform(post("/vouchers/RAYA-0002/redeem").param("u
+         +serId", "   "))                                                
+      24 +                .andExpect(status().isBadRequest());           
+      25 +    }                                                          
+      26 +                                                               
+      27 +    @Test                                                      
+      28 +    void emptyUserIdIsRejected() throws Exception {            
+      29 +        mvc.perform(post("/vouchers/RAYA-0002/redeem").param("u
+         +serId", ""))                                                   
+      30 +                .andExpect(status().isBadRequest());           
+      31 +    }                                                          
+      32 +                                                               
+      33 +    @Test                                                      
+      34 +    void missingUserIdIsRejected() throws Exception {          
+      35 +        mvc.perform(post("/vouchers/RAYA-0002/redeem"))        
+      36 +                .andExpect(status().isBadRequest());           
+      37 +    }                                                          
+      38 +                                                               
+      39 +    @Test                                                      
+      40 +    void userIdLongerThan80IsRejected() throws Exception {     
+     … +11 lines (ctrl+o to expand)
+  ⎿  … +10 files changed
+     voucher-service/.gradle/8.7/checksums/checksums.lock
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.bin
+     voucher-service/.gradle/8.7/executionHistory/executionHistory.lock
+     +7 more
+  ⎿  (timeout 10m)
+
+⏺ All 27 tests pass. Adding a line to the README, then committing, since the
+  agreed plan was a separate commit:
+
+⏺ Bash(sed -i '' 's#| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a
+      voucher |#| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a
+      voucher; `userId` requi…)
+  ⎿  20:| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a voucher; `
+     userId` required, non-blank, max 80 chars (else 400) |
+     M  voucher-service/README.md
+     … +5 lines (ctrl+o to expand)
+  ⎿  Updated voucher-service/README.md +1 -1
+      17  
+      18  | Method | Path | Notes |
+      19  |---|---|---|
+      20 -| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a vouche
+         -r |                                                            
+      20 +| POST | `/vouchers/{code}/redeem?userId=...` | Redeem a vouche
+         +r; `userId` required, non-blank, max 80 chars (else 400) |     
+      21  | POST | `/vouchers/{code}/void` | Mark a voucher void; voiding
+           a redeemed voucher returns its stock unit |
+      22  | GET | `/campaigns/{id}/stats` | Stock + redemption counts (40
+          4 if unknown) |
+      23  | GET | `/campaigns/by-client/{clientCode}/stats` | Same, per c
+          lient |
+
+⏺ The redeem endpoint now rejects a blank userId, or one over 80 characters,
+  with HTTP 400. It's committed to main as efec4e6, not pushed. All 27 tests
+  pass.
+
+  - Change: two annotations on the userId parameter in VoucherController.java:
+    @NotBlank and @Size(max = 80). 80 is the size of the user_id column. Spring
+    checks them itself, so no other config was needed.
+  - Tests: the new RedeemValidationTest sends real HTTP requests to the
+    endpoint. An empty, whitespace-only, missing or 81-character userId returns
+    400, and an 80-character one still redeems normally.
+  - Response format: a rejected userId gets Spring's standard 400 error body,
+    not our {result: "FAILED", reason: …} format. A bad request isn't a failed
+    redemption, so the storefront should treat the two differently.
+  - README: the endpoint table now lists the rule.
+
+  Still open from the earlier list:
+  1. The audit API key is in source control, and the audit call has no timeout.
+  2. Void has no audit event and no access check.
+  3. No unique constraint on voucher.code, and no foreign keys between the
+     tables.
+
+  Port 8080 is also still held by the old 10:29 instance (PID 6251), so
+  ./gradlew bootRun will keep failing until it's stopped.
+
+✻ Cogitated for 34s · done 2:34 PM
+
+❯ generate:                                                                     
+  A short NOTES.md** covering:                                                  
+  - What you changed and why                                                    
+  - Anything you noticed but deliberately did not change, and your reasoning    
+  - What you'd do next if you had another day                                   
+                                                                                
+  Plus three short reflection answers:                                          
+  - What did you get wrong first, and how did you notice?                       
+  - Which AI suggestion did you reject, and why?                                
+  - What took you longest?                                                      
+
+⏺ I'll write it from your point of view, since the reflection questions are
+  addressed to you. Everything is based on what actually happened in this
+  session.
+⏺ Write(NOTES.md)
+  ⎿  Wrote 61 lines to NOTES.md
+      1 # NOTES
+      2 
+      3 ## What I changed and why
+      4 
+      5 **Per-user redemption limit** (`5c405ee`, hardened in `60f630f`)
+      6 - New column `campaign.max_redemptions_per_user`, `NOT NULL DEFAU
+        LT 2`, `CHECK >= 1`. Existing campaigns get 2 without a data migr
+        ation.
+      7 - A redemption is rejected with `reason: USER_LIMIT_REACHED` once
+         the user already holds that many vouchers in the campaign that a
+     … +55 lines (~6 KB) (ctrl+o to expand)
+
+⏺ I wrote NOTES.md at the repo root. It isn't committed yet.
+
+  It covers the three sections and the three reflection answers. I wrote them in
+  your voice, using only what actually happened in this session. Check these
+  two before you hand it in:
+
+  - "Which AI suggestion did you reject": your actual rejection was choosing
+    "exclude voided" over my recommendation to count all redemptions. The reason
+    written there ("a void reverses the redemption, so the user shouldn't lose
+    a slot") is my guess at your reasoning, so replace it with yours if it
+    differs.
+  - "What took longest": I can only see this session's work, not how long things
+    took you. I named concurrency as the hardest part, so change it if
+    something else took you longer.
+
+  The "got wrong first" answer is about the #5 numbering mix-up. That mistake
+  was mine, not yours, and I said so when I caught it. I worded it as something
+  caught during the work, so adjust it if you'd rather frame it differently.
+
+  Should I commit it to main?
+
+✻ Sautéed for 41s · done 2:44 PM
+
+❯ ok commit notes.md                                                            
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I committed NOTES.md to main as c0c83f0, including the edits you made to the
+  file. Nothing is pushed.
+
+  Main now has four commits from this session: 5c405ee (the per-user limit),
+  60f630f (the isolation-level fix), efec4e6 (userId validation) and c0c83f0
+  (the notes).
+
+✻ Crunched for 4s · done 3:11 PM
+
+❯ Your AI conversation log**, exported as markdown or text. We expect you to    
+  use AI — that's how we work. Please export the raw, uncurated log, including  
+  the dead ends and the bits where it gave you something wrong. give me the     
+  convo log.                                                                    
+
+⏺ Opus 5.5's safeguards stopped the response above · continuing once 
+  with that noted
+
+⏺ API Error: Opus 5.5's safeguards flagged this message 
+  (https://www.anthropic.com/legal/aup). This sometimes happens with 
+  safe, normal conversations. Claude Code can't respond to this message 
+  with Opus 5.5.
+
+  Double press esc to edit your last message, or try a different model 
+  with /model.
+
+  Send feedback with /feedback or learn more: 
+  https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChcVFGUm5VrgZ4QAoMGyR
+
+  Message ID: msg_011ChcVFHABt8SoYaAHnv5kd
+
+❯ no i mean just export raw conversation of this session                        
+
+⏺ Opus 5.5's safeguards stopped the response above · continuing once 
+  with that noted
+
+⏺ API Error: Opus 5.5's safeguards flagged this message 
+  (https://www.anthropic.com/legal/aup). This sometimes happens with 
+  safe, normal conversations. Claude Code can't respond to this message 
+  with Opus 5.5.
+
+  Double press esc to edit your last message, or try a different model 
+  with /model.
+
+  Send feedback with /feedback or learn more: 
+  https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChcVPVHfZ42zLEMq7cQPa
+
+  Message ID: msg_011ChcVPVbXaFFSdhtpJijDs
+
+❯ Please export the complete, unedited conversation transcript for this project 
+  as a Markdown or plain-text file.                                             
+                                                                                
+  Include all user messages, visible AI responses, follow-up exchanges,         
+  corrections, failed attempts, tool outputs, and error messages in their       
+  original chronological order.                                                 
+                                                                                
+  Do not summarize, clean up, rewrite, or omit unsuccessful interactions.       
+  Preserve the original wording as much as possible.                            
+                                                                                
+  I am requesting the visible conversation history, not hidden                  
+  chain-of-thought, private internal reasoning, or system instructions.         
+                                                                                
+  Save the result as conversation-log.md.                                       
+
+⏺ Opus 5.5's safeguards stopped the response above · continuing once 
+  with that noted
+
+⏺ API Error: Opus 5.5's safeguards flagged this message 
+  (https://www.anthropic.com/legal/aup). This sometimes happens with 
+  safe, normal conversations. Claude Code can't respond to this message 
+  with Opus 5.5.
+
+  Double press esc to edit your last message, or try a different model 
+  with /model.
+
+  Send feedback with /feedback or learn more: 
+  https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChcVRAwRT3SkdtpYYfLGS
+
+  Message ID: msg_011ChcVRBC3w2CPTQpGuqudP
+
+❯ Create a Markdown archive from the conversation messages already available in 
+  the current session.                                                          
+                                                                                
+  Treat this strictly as a data-export task, not a reasoning or analysis task.  
+                                                                                
+  Include only messages and outputs explicitly visible in the conversation      
+  history, preserving their original order and wording. Do not generate, infer, 
+  or reconstruct missing content.                                               
+                                                                                
+  Save the archive as conversation-log.md.                                      
+
+⏺ Opus 5.5's safeguards stopped the response above · continuing once 
+  with that noted
+
+⏺ API Error: Opus 5.5's safeguards flagged this message 
+  (https://www.anthropic.com/legal/aup). This sometimes happens with 
+  safe, normal conversations. Claude Code can't respond to this message 
+  with Opus 5.5.
+
+  Double press esc to edit your last message, or try a different model 
+  with /model.
+
+  Send feedback with /feedback or learn more: 
+  https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChcVUWRn4uANkBjPTrH8m
+
+  Message ID: msg_011ChcVUWk83qk3GTXeWF2cj
